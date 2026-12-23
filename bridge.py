@@ -49,6 +49,10 @@ BUNDLE_DIR_RE = re.compile(
     r"(?:_(?P<n>\d+))?$"
 )
 
+# ntfy topic 只允许 URL 安全且不含层级/空白的字符，避免配置错误或注入。
+TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+ESCALATE_TITLE_MARKER = "未确认"
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "scan_debug_dir": r"C:\path\to\thermal-service\records\scan_debug",
     "ntfy_url": "http://127.0.0.1:2586",
@@ -174,35 +178,55 @@ def load_config(config_path: Path) -> Dict[str, Any]:
 
     cfg: Dict[str, Any] = dict(DEFAULT_CONFIG)
     cfg.update(raw)
+
+    def _cfg_float(key: str, message: str) -> float:
+        raw_val = cfg.get(key)
+        if isinstance(raw_val, bool):
+            raise ValueError(message)
+        if isinstance(raw_val, float) and not math.isfinite(raw_val):
+            raise ValueError(message)
+        try:
+            value = float(raw_val)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(message) from exc
+        if not math.isfinite(value):
+            raise ValueError(message)
+        return value
+
+    def _cfg_int(key: str, low: int, high: Optional[int], message: str) -> int:
+        raw_val = cfg.get(key)
+        if isinstance(raw_val, bool):
+            raise ValueError(message)
+        if isinstance(raw_val, float) and not math.isfinite(raw_val):
+            raise ValueError(message)
+        try:
+            value = int(raw_val)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(message) from exc
+        if value < low or (high is not None and value > high):
+            raise ValueError(message)
+        return value
+
     # 基础校验: 数值类型/范围不合法时给出明确错误, 不让服务带病启动。
+    # 注意: JSON 数字里的 NaN/Infinity 与 bool 都不能绕过校验。
     for key in ("poll_interval", "snapshot_timeout_sec", "ntfy_timeout_sec",
                 "retry_interval_sec", "max_scan_json_bytes", "max_image_bytes"):
-        try:
-            cfg[key] = float(cfg[key])
-        except (TypeError, ValueError) as exc:
-            raise ValueError("配置项 %s 必须是数字" % key) from exc
-        if cfg[key] <= 0:
-            raise ValueError("配置项 %s 必须大于 0" % key)
+        msg = "配置项 %s 必须是大于 0 的有限数字" % key
+        value = _cfg_float(key, msg)
+        if value <= 0:
+            raise ValueError(msg)
+        cfg[key] = value
     for key in ("cooldown_sec", "merge_deg", "cluster_merge_deg", "image_settle_sec"):
-        try:
-            cfg[key] = float(cfg[key])
-        except (TypeError, ValueError) as exc:
-            raise ValueError("配置项 %s 必须是数字" % key) from exc
-        if cfg[key] < 0:
-            raise ValueError("配置项 %s 不能小于 0" % key)
+        msg = "配置项 %s 必须是不小于 0 的有限数字" % key
+        value = _cfg_float(key, msg)
+        if value < 0:
+            raise ValueError(msg)
+        cfg[key] = value
     for key in ("snapshot_retries", "retries", "parse_retries"):
-        try:
-            cfg[key] = int(cfg[key])
-        except (TypeError, ValueError) as exc:
-            raise ValueError("配置项 %s 必须是整数" % key) from exc
-        if cfg[key] < (0 if key == "snapshot_retries" else 1):
-            raise ValueError("配置项 %s 超出允许范围" % key)
-    try:
-        cfg["priority"] = int(cfg["priority"])
-    except (TypeError, ValueError) as exc:
-        raise ValueError("配置项 priority 必须是 1~5 的整数") from exc
-    if not 1 <= cfg["priority"] <= 5:
-        raise ValueError("配置项 priority 必须是 1~5 的整数")
+        msg = "配置项 %s 必须是整数" % key
+        value = _cfg_int(key, 0 if key == "snapshot_retries" else 1, None, msg)
+        cfg[key] = value
+    cfg["priority"] = _cfg_int("priority", 1, 5, "配置项 priority 必须是 1~5 的整数")
 
     def _parse_tags(value: Any, name: str) -> List[str]:
         if isinstance(value, str):
@@ -214,35 +238,23 @@ def load_config(config_path: Path) -> Dict[str, Any]:
     cfg["tags"] = _parse_tags(cfg.get("tags", []), "tags")
 
     # ack 服务 / 未确认升级配置
-    try:
-        if isinstance(cfg.get("ack_port"), bool):
-            raise TypeError("bool")
-        cfg["ack_port"] = int(cfg["ack_port"])
-    except (TypeError, ValueError) as exc:
-        raise ValueError("配置项 ack_port 必须是 1~65535 的整数") from exc
-    if not 1 <= cfg["ack_port"] <= 65535:
-        raise ValueError("配置项 ack_port 必须是 1~65535 的整数")
-
-    try:
-        if isinstance(cfg.get("escalate_after_sec"), bool):
-            raise TypeError("bool")
-        cfg["escalate_after_sec"] = float(cfg["escalate_after_sec"])
-    except (TypeError, ValueError) as exc:
-        raise ValueError("配置项 escalate_after_sec 必须是大于 0 的数字") from exc
-    if not math.isfinite(cfg["escalate_after_sec"]) or cfg["escalate_after_sec"] <= 0:
-        raise ValueError("配置项 escalate_after_sec 必须是大于 0 的数字")
-    try:
-        if isinstance(cfg.get("escalate_priority"), bool):
-            raise TypeError("bool")
-        cfg["escalate_priority"] = int(cfg["escalate_priority"])
-    except (TypeError, ValueError) as exc:
-        raise ValueError("配置项 escalate_priority 必须是 1~5 的整数") from exc
-    if not 1 <= cfg["escalate_priority"] <= 5:
-        raise ValueError("配置项 escalate_priority 必须是 1~5 的整数")
+    cfg["ack_port"] = _cfg_int(
+        "ack_port", 1, 65535, "配置项 ack_port 必须是 1~65535 的整数")
+    cfg["escalate_after_sec"] = _cfg_float(
+        "escalate_after_sec", "配置项 escalate_after_sec 必须是大于 0 的有限数字")
+    if cfg["escalate_after_sec"] <= 0:
+        raise ValueError("配置项 escalate_after_sec 必须是大于 0 的有限数字")
+    cfg["escalate_priority"] = _cfg_int(
+        "escalate_priority", 1, 5, "配置项 escalate_priority 必须是 1~5 的整数")
     escalate_title = cfg.get("escalate_title")
     if not isinstance(escalate_title, str) or not escalate_title.strip():
         raise ValueError("配置项 escalate_title 必须是非空字符串")
-    cfg["escalate_title"] = escalate_title.strip()
+    escalate_title = escalate_title.strip()
+    if ESCALATE_TITLE_MARKER not in escalate_title:
+        raise ValueError(
+            "配置项 escalate_title 必须包含“%s”（Android App 只识别标题含该关键字的通知）"
+            % ESCALATE_TITLE_MARKER)
+    cfg["escalate_title"] = escalate_title
     cfg["escalate_tags"] = _parse_tags(cfg.get("escalate_tags", []), "escalate_tags")
 
     source_name = cfg.get("source_name", "")
@@ -255,9 +267,12 @@ def load_config(config_path: Path) -> Dict[str, Any]:
             raise ValueError("配置项 %s 必须是非空字符串" % key)
         cfg[key] = cfg[key].strip().rstrip("/")
     topic = cfg.get("topic")
-    if not isinstance(topic, str) or not topic.strip() or "/" in topic or any(c.isspace() for c in topic):
-        raise ValueError("配置项 topic 必须是非空且不含 '/'/空白的字符串")
-    cfg["topic"] = topic.strip()
+    if not isinstance(topic, str):
+        raise ValueError("配置项 topic 必须是非空字符串")
+    topic = topic.strip()
+    if not topic or not TOPIC_RE.match(topic):
+        raise ValueError("配置项 topic 只能包含字母、数字、'-'、'_'，且不能为空")
+    cfg["topic"] = topic
 
     for key in ("scan_debug_dir", "log_dir", "archive_dir", "pid_file"):
         if not isinstance(cfg.get(key), str) or not cfg[key].strip():
@@ -794,7 +809,22 @@ def build_escalation_title(alert: Alert, base_title: str) -> str:
     return append_source_name(base_title, getattr(alert, "source_name", ""))
 
 
-def build_escalation_message(alert: Alert, ack_public_base_url: str) -> str:
+def _format_escalate_seconds(value: Any) -> str:
+    """把升级等待秒数格式化为不含多余小数点的文本；非法值回退到默认 30。"""
+    try:
+        sec = float(value)
+    except (TypeError, ValueError):
+        sec = 30.0
+    if not math.isfinite(sec) or sec <= 0:
+        sec = 30.0
+    if float(sec).is_integer():
+        return str(int(sec))
+    return ("%.3f" % sec).rstrip("0").rstrip(".")
+
+
+def build_escalation_message(
+    alert: Alert, ack_public_base_url: str, escalate_after_sec: float = 30.0
+) -> str:
     base = (ack_public_base_url or "").strip().rstrip("/")
     if len(alert.positions) > 1:
         ordered = sorted(
@@ -812,7 +842,7 @@ def build_escalation_message(alert: Alert, ack_public_base_url: str) -> str:
     if source_name:
         lines.append("设备：%s" % source_name)
     lines.extend([
-        "30 秒内未点击收到，请立即查看",
+        "%s 秒内未点击收到，请立即查看" % _format_escalate_seconds(escalate_after_sec),
         "方向：%s" % direction,
         "置信度：%s" % confidence,
         "目标数：%d" % alert.target_count,
@@ -928,7 +958,9 @@ class NtfyPublisher:
         priority = int(self.cfg.get("escalate_priority", DEFAULT_CONFIG["escalate_priority"]))
         tags = self.cfg.get("escalate_tags", DEFAULT_CONFIG["escalate_tags"]) or []
         ack_base = str(self.cfg.get("ack_public_base_url", DEFAULT_CONFIG["ack_public_base_url"]))
-        message = build_escalation_message(alert, ack_base)
+        escalate_after = float(self.cfg.get(
+            "escalate_after_sec", DEFAULT_CONFIG["escalate_after_sec"]))
+        message = build_escalation_message(alert, ack_base, escalate_after)
         attempts = max(1, int(self.cfg["retries"]))
         interval = float(self.cfg["retry_interval_sec"])
         last_error: Optional[str] = None
@@ -1051,7 +1083,14 @@ class AckManager:
       pending --timeout--> escalating --> escalated（同一告警只升级一次）
       escalated/escalating --ack--> late_ack（记录迟到确认，不再发通知）
       重复 ack 幂等返回，不重复记录。
+
+    内存清理: 已终结记录（acked / cancelled / escalated）超过 TTL 或超过总条数
+    上限时从内存移除；JSONL 存档不受影响，进行中的 pending/escalating 永不清理。
     """
+
+    TERMINAL_TTL_SEC = 3600.0
+    MAX_ALERTS = 500
+    ESCALATE_WAIT_TIMEOUT_SEC = 60.0
 
     def __init__(self, cfg: Dict[str, Any], base_dir: Path, publisher: NtfyPublisher) -> None:
         self.cfg = cfg
@@ -1063,6 +1102,44 @@ class AckManager:
         self._alerts: Dict[str, Dict[str, Any]] = {}
         self._closed = False
 
+    def _prune_locked(self, now: Optional[float] = None) -> None:
+        """清理已终结的旧记录（仅在持有 self._lock 时调用）。"""
+        now = time.monotonic() if now is None else now
+        for alert_id in list(self._alerts):
+            rec = self._alerts[alert_id]
+            if rec["state"] in ("pending", "escalating"):
+                continue
+            terminal_at = rec.get("terminal_at")
+            if terminal_at is None:
+                terminal_at = rec.get("published_mono", now)
+                rec["terminal_at"] = terminal_at
+            if now - terminal_at >= self.TERMINAL_TTL_SEC:
+                timer = rec.get("timer")
+                if timer is not None:
+                    timer.cancel()
+                del self._alerts[alert_id]
+        if len(self._alerts) > self.MAX_ALERTS:
+            terminal = sorted(
+                (
+                    (
+                        rec.get("terminal_at",
+                                rec.get("published_mono", 0.0)),
+                        alert_id,
+                    )
+                    for alert_id, rec in self._alerts.items()
+                    if rec["state"] not in ("pending", "escalating")
+                ),
+                key=lambda item: item[0],
+            )
+            for _, alert_id in terminal:
+                if len(self._alerts) <= self.MAX_ALERTS:
+                    break
+                rec = self._alerts.pop(alert_id, None)
+                if rec is not None:
+                    timer = rec.get("timer")
+                    if timer is not None:
+                        timer.cancel()
+
     # ---- 注册 ----
     def register(self, alert: Alert, bundle_name: str = "", bundle_mode: str = "") -> bool:
         alert_id = getattr(alert, "alert_id", "") or ""
@@ -1073,6 +1150,7 @@ class AckManager:
             if self._closed:
                 LOG.warning("AckManager 已关闭，忽略注册 alert_id=%s", alert_id)
                 return False
+            self._prune_locked()
             existing = self._alerts.get(alert_id)
             if existing is not None:
                 LOG.warning("告警 alert_id=%s 重复注册，忽略", alert_id)
@@ -1089,13 +1167,16 @@ class AckManager:
                 "published_at": now_wall,
                 "published_mono": time.monotonic(),
                 "state": "pending",
+                "terminal_at": None,
                 "acked_at": None,
                 "late_acked": False,
                 "escalated_at": None,
+                "escalate_title": None,
                 "escalate_ntfy_id": None,
                 "escalate_error": None,
                 "escalate_attempts": 0,
                 "escalate_message": None,
+                "escalate_done": threading.Event(),
                 "timer": timer,
             }
             self._alerts[alert_id] = rec
@@ -1112,109 +1193,150 @@ class AckManager:
                 return
             rec["state"] = "escalating"
             alert: Alert = rec["alert"]
-        LOG.warning("告警超时未确认，发送升级通知 alert_id=%s 标题=%s",
-                    alert_id, alert.title)
+            done_event = rec.get("escalate_done")
+        if done_event is None:
+            done_event = threading.Event()
         try:
-            result = self.publisher.publish_escalation(alert)
-        except Exception as exc:  # noqa: BLE001 - 升级失败不能崩溃
-            result = PublishResult(ok=False, message_id=None, error=str(exc), attempts=1)
-        escalate_title = build_escalation_title(
-            alert, str(self.cfg.get("escalate_title", DEFAULT_CONFIG["escalate_title"])))
-        ack_base = str(self.cfg.get("ack_public_base_url", DEFAULT_CONFIG["ack_public_base_url"]))
-        escalate_message = build_escalation_message(alert, ack_base)
-        with self._lock:
-            rec = self._alerts.get(alert_id)
-            if rec is None:
-                return
-            rec["state"] = "escalated"
-            rec["escalated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-            rec["escalate_ntfy_id"] = result.message_id
-            rec["escalate_error"] = result.error
-            rec["escalate_attempts"] = result.attempts
-            rec["escalate_message"] = escalate_message
-        if result.ok:
-            LOG.warning("升级通知已发送 alert_id=%s ntfy_id=%s attempts=%d 标题=%s",
-                        alert_id, result.message_id, result.attempts, escalate_title)
-        else:
-            LOG.error("升级通知最终失败 alert_id=%s attempts=%d error=%s",
-                      alert_id, result.attempts, result.error)
-        record = _alert_base_record(alert, "escalated")
-        record.update({
-            "event": "escalated",
-            "bundle": rec.get("bundle", ""),
-            "mode": rec.get("mode", ""),
-            "clock": alert.clock,
-            "published_at": rec.get("published_at"),
-            "escalated_at": rec.get("escalated_at"),
-            "escalate_title": escalate_title,
-            "escalate_message": escalate_message,
-            "escalate_ntfy_id": result.message_id,
-            "escalate_error": result.error,
-            "ntfy_id": result.message_id,
-            "error": result.error,
-            "attempts": result.attempts,
-        })
-        append_archive_record(self.cfg, self.base_dir, record)
-
-    # ---- 确认 ----
-    def acknowledge(self, alert_id: str) -> Tuple[str, Optional[Dict[str, Any]]]:
-        """返回 (result, record)；result ∈ acked / duplicate / late_ack / duplicate_late / unknown。"""
-        with self._lock:
-            rec = self._alerts.get(alert_id)
-            if rec is None:
-                return "unknown", None
-            if rec["state"] == "acked":
-                return "duplicate", rec
-            if rec["state"] == "pending":
-                rec["state"] = "acked"
-                rec["acked_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-                timer = rec.get("timer")
-                if timer is not None:
-                    timer.cancel()
-                alert: Alert = rec["alert"]
-                LOG.info("收到确认 ack alert_id=%s 标题=%s（已取消升级计时）",
-                         alert_id, alert.title)
-                record = _alert_base_record(alert, "ack")
+            escalate_title = build_escalation_title(
+                alert, str(self.cfg.get("escalate_title", DEFAULT_CONFIG["escalate_title"])))
+            ack_base = str(self.cfg.get("ack_public_base_url", DEFAULT_CONFIG["ack_public_base_url"]))
+            escalate_after = float(self.cfg.get(
+                "escalate_after_sec", DEFAULT_CONFIG["escalate_after_sec"]))
+            escalate_message = build_escalation_message(alert, ack_base, escalate_after)
+            LOG.warning("告警超时未确认，发送升级通知 alert_id=%s 标题=%s",
+                        alert_id, alert.title)
+            try:
+                result = self.publisher.publish_escalation(alert)
+            except Exception as exc:  # noqa: BLE001 - 升级失败不能崩溃
+                result = PublishResult(ok=False, message_id=None, error=str(exc), attempts=1)
+            # 先落盘 escalated 记录并更新状态，再唤醒等待中的迟到确认，
+            # 保证 JSONL 中 escalated 永远排在 late_ack 之前且字段完整。
+            with self._lock:
+                rec = self._alerts.get(alert_id)
+                if rec is None:
+                    return
+                rec["state"] = "escalated"
+                rec["terminal_at"] = time.monotonic()
+                rec["escalated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                rec["escalate_title"] = escalate_title
+                rec["escalate_ntfy_id"] = result.message_id
+                rec["escalate_error"] = result.error
+                rec["escalate_attempts"] = result.attempts
+                rec["escalate_message"] = escalate_message
+                record = _alert_base_record(alert, "escalated")
                 record.update({
-                    "event": "ack",
+                    "event": "escalated",
                     "bundle": rec.get("bundle", ""),
                     "mode": rec.get("mode", ""),
                     "clock": alert.clock,
                     "published_at": rec.get("published_at"),
-                    "acked_at": rec.get("acked_at"),
-                    "late": False,
+                    "escalated_at": rec.get("escalated_at"),
+                    "escalate_title": escalate_title,
+                    "escalate_message": escalate_message,
+                    "escalate_ntfy_id": result.message_id,
+                    "escalate_error": result.error,
+                    "ntfy_id": result.message_id,
+                    "error": result.error,
+                    "attempts": result.attempts,
                 })
                 append_archive_record(self.cfg, self.base_dir, record)
-                return "acked", rec
-            # escalating / escalated -> 迟到确认
-            if rec.get("late_acked"):
-                return "duplicate_late", rec
-            rec["late_acked"] = True
-            rec["acked_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-            alert = rec["alert"]
-            LOG.info("收到迟到确认 late_ack alert_id=%s 标题=%s（已升级过，不再发通知）",
-                     alert_id, alert.title)
-            record = _alert_base_record(alert, "late_ack")
-            record.update({
-                "event": "late_ack",
-                "bundle": rec.get("bundle", ""),
-                "mode": rec.get("mode", ""),
-                "clock": alert.clock,
-                "published_at": rec.get("published_at"),
-                "acked_at": rec.get("acked_at"),
-                "escalated_at": rec.get("escalated_at"),
-                "late": True,
-            })
-            append_archive_record(self.cfg, self.base_dir, record)
-            return "late_ack", rec
+            if result.ok:
+                LOG.warning("升级通知已发送 alert_id=%s ntfy_id=%s attempts=%d 标题=%s",
+                            alert_id, result.message_id, result.attempts, escalate_title)
+            else:
+                LOG.error("升级通知最终失败 alert_id=%s attempts=%d error=%s",
+                          alert_id, result.attempts, result.error)
+        finally:
+            done_event.set()
+
+    def _write_late_ack_locked(self, rec: Dict[str, Any], alert_id: str) -> Tuple[str, Dict[str, Any]]:
+        """写入迟到确认记录（仅在持有 self._lock 时调用）。"""
+        if rec.get("late_acked"):
+            return "duplicate_late", rec
+        rec["late_acked"] = True
+        rec["acked_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        alert: Alert = rec["alert"]
+        LOG.info("收到迟到确认 late_ack alert_id=%s 标题=%s（已升级过，不再发通知）",
+                 alert_id, alert.title)
+        record = _alert_base_record(alert, "late_ack")
+        record.update({
+            "event": "late_ack",
+            "bundle": rec.get("bundle", ""),
+            "mode": rec.get("mode", ""),
+            "clock": alert.clock,
+            "published_at": rec.get("published_at"),
+            "acked_at": rec.get("acked_at"),
+            "escalated_at": rec.get("escalated_at"),
+            "escalate_title": rec.get("escalate_title"),
+            "escalate_message": rec.get("escalate_message"),
+            "escalate_ntfy_id": rec.get("escalate_ntfy_id"),
+            "escalate_error": rec.get("escalate_error"),
+            "escalate_attempts": rec.get("escalate_attempts", 0),
+            "late": True,
+        })
+        append_archive_record(self.cfg, self.base_dir, record)
+        return "late_ack", rec
+
+    # ---- 确认 ----
+    def acknowledge(self, alert_id: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """返回 (result, record)；result ∈ acked / duplicate / late_ack / duplicate_late / unknown。"""
+        waited_for_escalation = False
+        while True:
+            wait_event: Optional[threading.Event] = None
+            with self._lock:
+                self._prune_locked()
+                rec = self._alerts.get(alert_id)
+                if rec is None:
+                    return "unknown", None
+                state = rec["state"]
+                if state == "acked":
+                    return "duplicate", rec
+                if state == "pending":
+                    rec["state"] = "acked"
+                    rec["terminal_at"] = time.monotonic()
+                    rec["acked_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                    timer = rec.get("timer")
+                    if timer is not None:
+                        timer.cancel()
+                    alert: Alert = rec["alert"]
+                    LOG.info("收到确认 ack alert_id=%s 标题=%s（已取消升级计时）",
+                             alert_id, alert.title)
+                    record = _alert_base_record(alert, "ack")
+                    record.update({
+                        "event": "ack",
+                        "bundle": rec.get("bundle", ""),
+                        "mode": rec.get("mode", ""),
+                        "clock": alert.clock,
+                        "published_at": rec.get("published_at"),
+                        "acked_at": rec.get("acked_at"),
+                        "late": False,
+                    })
+                    append_archive_record(self.cfg, self.base_dir, record)
+                    return "acked", rec
+                if state == "escalating" and not waited_for_escalation:
+                    wait_event = rec.get("escalate_done")
+                    if wait_event is None:
+                        # 没有事件对象时不要空转，直接按当前状态写迟到确认。
+                        waited_for_escalation = True
+                if state != "escalating" or waited_for_escalation:
+                    # escalating / escalated -> 迟到确认
+                    return self._write_late_ack_locked(rec, alert_id)
+            if wait_event is not None:
+                LOG.info("收到迟到确认，等待升级结果落盘后记录 alert_id=%s", alert_id)
+                if not wait_event.wait(timeout=self.ESCALATE_WAIT_TIMEOUT_SEC):
+                    LOG.warning("等待升级结果落盘超时（%.0fs）alert_id=%s，按当前状态记录迟到确认",
+                                self.ESCALATE_WAIT_TIMEOUT_SEC, alert_id)
+                waited_for_escalation = True
 
     # ---- 查询/测试辅助 ----
     def get(self, alert_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
+            self._prune_locked()
             return self._alerts.get(alert_id)
 
     def pending_count(self) -> int:
         with self._lock:
+            self._prune_locked()
             return sum(
                 1 for rec in self._alerts.values()
                 if rec["state"] in ("pending", "escalating", "escalated")
@@ -1222,6 +1344,7 @@ class AckManager:
 
     def timer_count(self) -> int:
         with self._lock:
+            self._prune_locked()
             return sum(
                 1 for rec in self._alerts.values()
                 if rec["state"] == "pending" and rec.get("timer") is not None
@@ -1236,8 +1359,12 @@ class AckManager:
                 if timer is not None:
                     timer.cancel()
                     cancelled += 1
+                done_event = rec.get("escalate_done")
+                if done_event is not None and rec["state"] != "escalating":
+                    done_event.set()
                 if rec["state"] == "pending":
                     rec["state"] = "cancelled"
+                    rec["terminal_at"] = time.monotonic()
             n_pending = len(self._alerts)
         if n_pending:
             LOG.info("AckManager 关闭：已取消未到期计时（告警记录 %d 条，timer cancel %d）",
@@ -1393,7 +1520,20 @@ class Watcher:
     def shutdown(self) -> None:
         self.ack_manager.shutdown()
 
-    def take_baseline(self) -> None:
+    def take_baseline(self) -> bool:
+        """对当前已存在的调试包做基线快照。
+
+        目录不存在时返回 False 且不标记基线完成；等目录首次出现后再快照，
+        避免把目录出现前就存在（或出现瞬间已有）的历史包当成新包重推。
+        """
+        if not self.scan_debug_dir.exists():
+            if not self._missing_dir_logged:
+                self._missing_dir_logged = True
+                LOG.warning(
+                    "scan_debug_dir 当前不存在：%s（暂不建立基线，目录出现后先快照已有包）",
+                    self.scan_debug_dir,
+                )
+            return False
         bundles = list_bundle_dirs(self.scan_debug_dir)
         self.processed = {p.name for p in bundles}
         self._baseline_done = True
@@ -1401,9 +1541,7 @@ class Watcher:
                  self.scan_debug_dir, len(bundles))
         if bundles:
             LOG.info("基线最新包：%s", bundles[-1].name)
-        if not self.scan_debug_dir.exists():
-            self._missing_dir_logged = True
-            LOG.warning("scan_debug_dir 当前不存在：%s（仅监听，不会创建该目录）", self.scan_debug_dir)
+        return True
 
     def scan_once(self) -> None:
         if not self.scan_debug_dir.exists():
@@ -1414,6 +1552,10 @@ class Watcher:
         if self._missing_dir_logged:
             self._missing_dir_logged = False
             LOG.info("scan_debug_dir 已出现：%s", self.scan_debug_dir)
+        if not self._baseline_done:
+            # 启动时目录不存在：首次出现时先做基线快照，再开始监听之后的新包。
+            if not self.take_baseline():
+                return
 
         bundles = list_bundle_dirs(self.scan_debug_dir)
         current = {p.name for p in bundles}
@@ -1492,7 +1634,7 @@ class Watcher:
                 self.cfg, self.base_dir, bundle, alert, "sent",
                 image=image, ntfy_id=result.message_id, attempts=result.attempts,
             )
-            # 仅在 ntfy 推送成功后注册 30 秒未确认计时。
+            # 仅在 ntfy 推送成功后注册未确认升级计时（时长由 escalate_after_sec 配置）。
             self.ack_manager.register(alert, bundle_name=bundle.name, bundle_mode=bundle.mode)
         else:
             LOG.error("推送最终失败（已尝试 %d 次）：%s；包=%s 标题=%s alert_id=%s",

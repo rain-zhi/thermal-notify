@@ -13,9 +13,9 @@ import android.util.Log;
 /**
  * 常驻守护前台服务（foregroundServiceType=mediaPlayback）。
  *
- * 打开 App 时由 MainActivity 启动，保持进程存活并拥有后台播放音频的前台服务身份；
- * 收到升级通知时 AlertListenerService 也会尝试把触发意图交给它（失败则直接在
- * listener 进程内调用 AlarmEngine 播放，保证声音仍会响）。
+ * 打开 App 时由 MainActivity 启动，保持进程存活并拥有后台播放音频的前台服务身份。
+ * 警报只由 AlertListenerService 直接调用 AlarmEngine 触发；本服务只负责保活、
+ * 处理旧版 ACTION_ACK 兼容动作，以及在启动时恢复异常退出遗留的闹钟音量。
  */
 public class AlertGuardService extends Service {
     private static final String TAG = "ThermalAlert";
@@ -32,25 +32,37 @@ public class AlertGuardService extends Service {
         super.onCreate();
         running = true;
         AlarmEngine.ensureChannels(this);
+        // 进程崩溃/被杀后可能残留 volume_changed 标记，启动守护服务时在空闲状态下补恢复。
+        AlarmEngine.recoverStaleVolumeIfIdle(this);
         Log.i(TAG, "guard service created");
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        Notification n = buildGuardNotification();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(GUARD_NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-        } else {
-            startForeground(GUARD_NOTIFICATION_ID, n);
-        }
         String action = intent != null && intent.getAction() != null ? intent.getAction() : ACTION_START;
+        try {
+            Notification n = buildGuardNotification();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(GUARD_NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } else {
+                startForeground(GUARD_NOTIFICATION_ID, n);
+            }
+        } catch (Exception e) {
+            // Android 12+ 后台启动 FGS 受限或权限/类型异常：记录并降级停止，
+            // 不影响 AlertListenerService 已直接触发的警报路径。
+            Log.e(TAG, "startForeground failed, stop guard service gracefully: " + e);
+            running = false;
+            try {
+                stopSelf();
+            } catch (Exception ignored) {
+            }
+            return START_NOT_STICKY;
+        }
+        AlarmEngine.recoverStaleVolumeIfIdle(this);
         Log.i(TAG, "guard onStartCommand action=" + action);
-        if (ACTION_TRIGGER.equals(action) && intent != null) {
-            String title = intent.getStringExtra("title");
-            String text = intent.getStringExtra("text");
-            String alertId = intent.getStringExtra("alert_id");
-            String ackUrl = intent.getStringExtra("ack_url");
-            AlarmEngine.trigger(this, title, text, alertId, ackUrl, false);
+        if (ACTION_TRIGGER.equals(action)) {
+            // 旧版延迟 intent 兼容：不再二次触发警报，避免重复响铃。
+            Log.i(TAG, "legacy ACTION_TRIGGER ignored (alarm triggered directly by listener)");
         } else if (ACTION_ACK.equals(action)) {
             AlarmEngine.acknowledge(this, "guard_service_ack");
         } else if (ACTION_STOP_GUARD.equals(action)) {

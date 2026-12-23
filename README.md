@@ -49,7 +49,7 @@
 - ntfy 服务端 v2.38.4（Windows amd64）
 - Android 手机：
   - ntfy App（F-Droid 或官方渠道安装，本仓库不分发第三方 APK）
-  - 本仓库的“热源警报”App（可从 Releases 下载 APK，或按本文档自行构建）
+  - 本仓库的“热源警报”App（minSdk 26，需 Android 8.0+；可从 Releases 下载 APK，或按本文档自行构建）
 
 ## 目录结构
 
@@ -112,9 +112,9 @@ Copy-Item config.example.json config.json
 | `ack_port` | 本机确认服务端口，默认 `2587` |
 | `ack_public_base_url` | 手机回发确认的地址，例如 `http://192.168.1.100:2587`；会写进通知里的【收到】按钮和“确认地址” |
 | `source_name` | 机器显示名，例如 `1号机`；留空则不显示机器后缀 |
-| `topic` | ntfy 主题，默认 `thermal-alert` |
-| `escalate_after_sec` | 未确认升级等待时间，默认 30 秒 |
-| `escalate_priority` / `escalate_title` / `escalate_tags` | 升级通知的优先级、标题、标签 |
+| `topic` | ntfy 主题，默认 `thermal-alert`；只允许字母、数字、`-`、`_` |
+| `escalate_after_sec` | 未确认升级等待时间，默认 30 秒；升级通知正文中的秒数也使用该配置 |
+| `escalate_priority` / `escalate_title` / `escalate_tags` | 升级通知的优先级、标题、标签；`escalate_title` 必须包含“未确认”（手机 App 只识别标题含“未确认”的通知） |
 
 `config.json` 已被 `.gitignore` 忽略，不会被提交。
 
@@ -130,10 +130,12 @@ Copy-Item config.example.json config.json
 pwsh -NoProfile -File scripts\service-ctl.ps1 -Action status
 ```
 
-启动后会检查：
+启动后会等待并校验两项健康检查，任一项失败都会打印对应日志并返回非零：
 
-- ntfy：`http://127.0.0.1:2586/v1/health`
-- ack：`http://127.0.0.1:2587/health`
+- ntfy：`http://127.0.0.1:2586/v1/health`，返回 `healthy: true`
+- ack：`http://127.0.0.1:2587/health`，返回 `{"ok": true}`
+
+启动脚本会按配置文件所在目录解析配置里的相对路径（`log_dir`、`pid_file`、`archive_dir`、ntfy 缓存目录等），与 `bridge.py` 行为一致；`stop-notify.bat` 在 `config.json` 丢失或损坏时也会回退到默认路径清理本项目进程。
 
 停止：
 
@@ -166,13 +168,20 @@ netsh advfirewall firewall add rule name="thermal-notify ack 2587" dir=in action
 
 #### 从 Releases 安装
 
-下载 `thermal-alert.apk` 并安装到 Android 手机。手机需要授予：
+从 [Releases](https://github.com/rain-zhi/thermal-notify/releases) 下载 `thermal-alert-v1.1.apk`（版本 1.1，versionCode 2；SHA256 以 Release 页面说明为准）并安装到 Android 手机。
+
+> 注：当前 Release 中的 `thermal-alert-v1.1.apk` 是较早的构建，尚未包含仓库最新源码里的修复（如相机权限/闪光灯、静音提示、确认地址限制等）；如需这些修复，请按下方“从源码构建”重新构建并安装。后续发布新 Release 后会更新此说明。
+
+手机需要授予：
 
 - 通知使用权（监听 ntfy 通知）
 - 通知权限、全屏通知（Android 14+）
+- 相机权限（运行时授权；仅用于警报时闪光灯）
 - 电池优化白名单 / 自启动 / 后台高耗电允许（国产 ROM 常见要求）
 
-可在 App 主界面查看权限状态并跳转系统设置。App 默认处于“静音测试模式”前的正常状态；测试时可勾选“静音测试模式”，只显示全屏界面/通知/日志，不响铃、不震动、不闪光、不改音量。
+Android 13+ 通过浏览器/文件管理器侧载 APK 时，系统可能以“受限设置”拦截“通知使用权”。如开启开关为灰色不可用，请到系统“设置 → 应用 → 热源警报 → 应用信息 → 右上角菜单 → 允许受限设置”，再返回开启通知使用权。
+
+可在 App 主界面查看权限状态并跳转系统设置。App 默认处于正常状态（“静音测试模式”默认关闭）；测试时可勾选“静音测试模式”，只显示全屏界面/通知/日志，不响铃、不震动、不闪光、不改音量。注意：该模式开启期间对真实告警同样不响铃/不震动/不闪光，全屏界面和通知会显示“静音测试模式已开启（不响铃/不震动/不闪光）”提示；测试结束后请记得关闭。
 
 #### 从源码构建
 
@@ -185,15 +194,17 @@ netsh advfirewall firewall add rule name="thermal-notify ack 2587" dir=in action
 pwsh -NoProfile -File android-app\build.ps1 -JbrBin "C:\path\to\jdk\bin" -ToolchainDir "C:\path\to\android-sdk"
 ```
 
-脚本用纯命令行工具链（aapt2 / javac / d8 / zipalign / apksigner）构建，不依赖 Gradle。首次构建会在 `android-app\keystore\` 生成本地调试签名密钥，该目录已被 `.gitignore` 忽略。
+脚本用纯命令行工具链（aapt2 / javac / d8 / zipalign / apksigner）构建，不依赖 Gradle。构建产物为 `android-app\build\thermal-alert.apk`（minSdk 26 / Android 8.0+，targetSdk 35），并生成 `android-app\build\build_info.txt` 记录 size/SHA256。
+
+首次构建会在 `android-app\keystore\` 生成本地调试签名密钥，该目录已被 `.gitignore` 忽略。自建 APK 使用的是这个本地 keystore，与 Releases 发布包签名不同：如果手机上已安装 Release 版，直接覆盖安装会因签名不一致失败，需要先卸载旧版再安装自建版；或者长期固定保留同一个 `android-app\keystore\` 用于自建升级。
 
 ## 手机端工作方式
 
 1. 手机 ntfy 收到普通通知：`发现热源 · 方向`（可选带抓拍图）。
-2. 30 秒内点击通知里的【收到】按钮：
+2. 升级等待时间内（默认 30 秒，由 `escalate_after_sec` 配置）点击通知里的【收到】按钮：
    - ntfy 向通知里的 `ack_public_base_url/ack/<告警编号>` 发 HTTP POST；
    - bridge 取消该告警的升级计时，不再发送升级通知。
-3. 30 秒内未点击：
+3. 超时未点击：
    - bridge 发送 `【未确认】热源告警`（priority、tags 可配），正文带告警编号、方向、置信度、时间和“确认地址”。
 4. 手机“热源警报”App 监听 ntfy 通知，只对标题含“未确认”的通知触发：
    - 弹出全屏红色界面；
@@ -285,7 +296,9 @@ Remove-Item Env:THERMAL_NOTIFY_TEST_NTFY_PORT
 ## 注意事项与已知限制
 
 - **无认证、无 TLS**：ntfy 和 ack 服务默认是明文 HTTP，没有账号鉴权。建议只在可信局域网使用；需要公网/跨网访问时请自行加反向代理、TLS 和鉴权。
-- **topic 可见性**：知道 ntfy 服务器地址和 topic 的人可以订阅或发布消息。
+- **topic 可见性与伪造告警**：知道 ntfy 服务器地址和 topic 的人可以订阅或发布消息，也可以伪造标题含“未确认”的通知，触发手机全屏警报或伪造“确认地址”。建议仅在内网/可信局域网使用，配合防火墙限制来源；可用难以猜测的 topic 名降低被扫到概率，必要时在反向代理增加鉴权。
+- **确认地址限制**：手机 App 只会向回环地址、RFC1918 私有地址、链路本地地址（含 IPv6 等价地址）以及你在 App 主界面配置的兜底确认地址主机发送 ack，其他地址会被拒绝并写入日志。升级通知里的“确认地址”仍应在可信网络中使用。
+- **静音测试模式**：开启时对真实告警也只显示全屏/通知/日志，不响铃、不震动、不闪光、不改音量；界面和通知会显示静音提示，测试后请关闭。
 - **手机通知监听**：App 依赖 Android 通知使用权监听 ntfy 通知。部分系统在覆盖安装 App 后不会自动重新绑定监听服务，如收不到通知，执行：
   ```powershell
   adb shell cmd notification allow_listener com.jiqigou.thermalalert/com.jiqigou.thermalalert.AlertListenerService
@@ -296,6 +309,7 @@ Remove-Item Env:THERMAL_NOTIFY_TEST_NTFY_PORT
 - **勿扰/音量为 0**：不同 ROM 对闹钟音量和勿扰的处理可能不同；正式使用前请在目标手机上实测一次真实响铃/震动/闪光。
 - **ntfy 详情页**：触发升级时不要让手机停留在 ntfy 某个 topic 的详情页面，否则升级通知可能只出现在 App 内列表而不产生系统通知，导致“热源警报”App 收不到。
 - **USB reverse**：每次 USB 重连后要重新执行 `adb reverse`。
+- **自建/Release 签名**：Releases 包与自建 APK 签名不同；覆盖安装前需卸载旧版，或固定使用同一 `android-app\keystore\` 构建。
 - **App 更新**：更新 APK 后建议检查通知监听服务是否仍在 Live 状态。
 
 ## 第三方组件

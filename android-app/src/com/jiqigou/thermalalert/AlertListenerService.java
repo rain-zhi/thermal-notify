@@ -25,7 +25,16 @@ public class AlertListenerService extends NotificationListenerService {
     private static final Pattern ID_PATTERN = Pattern.compile("告警编号[：:]\\s*([0-9a-fA-F]{8})");
     private static final Pattern ACK_URL_PATTERN = Pattern.compile("确认地址[：:]\\s*(https?://\\S+)");
     private static final long DEDUP_WINDOW_MS = 10 * 60 * 1000L;
+    /** 无 alertId 的通知只能按 title+text 去重，使用短时间窗口避免长时间误抑制重复告警。 */
+    private static final long DEDUP_WINDOW_NO_ID_MS = 30 * 1000L;
     private static final String KEY_RECENT_TRIGGERS = "recent_trigger_records";
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        // 监听服务常由系统在开机/重连时拉起：若上次进程异常退出留下音量标记，空闲时补恢复。
+        AlarmEngine.recoverStaleVolumeIfIdle(this);
+    }
 
     @Override
     public void onListenerConnected() {
@@ -91,44 +100,48 @@ public class AlertListenerService extends NotificationListenerService {
             ackUrl = trimTrailingPunctuation(ackUrl);
         }
 
-        String key = alertId != null && !alertId.isEmpty() ? alertId : (title + "|" + fullText);
+        String key;
+        long windowMs;
+        String displayTitle = !title.isEmpty() ? title : titleBig;
+        if (alertId != null && !alertId.isEmpty()) {
+            key = alertId;
+            windowMs = DEDUP_WINDOW_MS;
+        } else {
+            key = displayTitle + "|" + fullText;
+            windowMs = DEDUP_WINDOW_NO_ID_MS;
+        }
         long now = System.currentTimeMillis();
         SharedPreferences sp = getSharedPreferences(AlarmEngine.PREFS, MODE_PRIVATE);
-        if (isDuplicateTrigger(sp, key, now)) {
+        if (isDuplicateTrigger(sp, key, now, windowMs)) {
             Log.i(TAG, "duplicate escalation ignored key=" + key);
             return;
         }
         sp.edit().putString("last_trigger_key", key).putLong("last_trigger_time", now).apply();
 
-        String displayTitle = !title.isEmpty() ? title : titleBig;
         Log.i(TAG, "=== ESCALATION DETECTED === title=" + displayTitle
                 + " alert_id=" + alertId + " ackUrl=" + ackUrl);
         Log.i(TAG, "escalation body=" + fullText.replace('\n', '|'));
 
-        // 1) 直接在本进程触发警报（即使前台服务启动受限，声音/震动/通知仍会执行）。
+        // 唯一触发路径：在监听服务进程内直接触发警报（即使前台服务启动受限，声音/震动/通知仍会执行）。
         AlarmEngine.trigger(getApplicationContext(), displayTitle, fullText, alertId, ackUrl, false);
 
-        // 2) 尽力确保守护前台服务处于运行状态（Android 12+ 后台启动 FGS 可能被拒绝，失败则降级）。
+        // 仅尽力确保守护前台服务处于运行状态（保活）；不再通过 ACTION_TRIGGER 二次触发警报。
         try {
             Intent i = new Intent(this, AlertGuardService.class)
-                    .setAction(AlertGuardService.ACTION_TRIGGER)
-                    .putExtra("title", displayTitle)
-                    .putExtra("text", fullText)
-                    .putExtra("alert_id", alertId == null ? "" : alertId)
-                    .putExtra("ack_url", ackUrl == null ? "" : ackUrl);
+                    .setAction(AlertGuardService.ACTION_START);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(i);
             } else {
                 startService(i);
             }
-            Log.i(TAG, "guard service start requested");
+            Log.i(TAG, "guard service keepalive start requested");
         } catch (Exception e) {
-            Log.w(TAG, "guard service start failed (fallback to direct engine): " + e);
+            Log.w(TAG, "guard service start failed (direct engine trigger already done): " + e);
         }
     }
 
-    /** 记录最近 10 分钟已触发的告警 key（支持两条告警交错到达，不会互相顶掉去重）。 */
-    private boolean isDuplicateTrigger(SharedPreferences sp, String key, long now) {
+    /** 记录最近已触发的告警 key（支持两条告警交错到达，不会互相顶掉去重）。 */
+    private boolean isDuplicateTrigger(SharedPreferences sp, String key, long now, long windowMs) {
         Set<String> old = sp.getStringSet(KEY_RECENT_TRIGGERS, new HashSet<String>());
         Set<String> kept = new HashSet<String>();
         String safeKey = key == null ? "" : key.replace("\u001f", " ");
@@ -147,7 +160,7 @@ public class AlertListenerService extends NotificationListenerService {
             } catch (NumberFormatException e) {
                 continue;
             }
-            if (now - t >= DEDUP_WINDOW_MS) {
+            if (now - t >= windowMs) {
                 continue;
             }
             String k = item.substring(sep + 1);

@@ -1,5 +1,6 @@
 package com.jiqigou.thermalalert;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -7,6 +8,7 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.media.AudioAttributes;
@@ -26,10 +28,14 @@ import android.util.Log;
 
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * 闹钟级警报引擎（进程内单例，主线程调度）。
@@ -57,6 +63,10 @@ public final class AlarmEngine {
 
     private static final String KEY_ORIG_VOLUME = "orig_alarm_volume";
     private static final String KEY_VOLUME_CHANGED = "volume_changed";
+    /** 最近已确认的 alertId（带时间戳），防止延迟通知/intent 在用户确认后重新触发警报。 */
+    private static final String KEY_RECENT_ACKED = "recent_acked_alerts";
+    private static final long RECENT_ACKED_TTL_MS = 10 * 60 * 1000L;
+    private static final Pattern ACK_ID_PATTERN = Pattern.compile("^[0-9a-fA-F]{8}$");
 
     private static AlarmEngine sInstance;
 
@@ -163,6 +173,32 @@ public final class AlarmEngine {
         return active;
     }
 
+    /** 当前警报是否处于静音测试模式（仅用于界面/通知提示，不改变静音行为）。 */
+    public boolean isSilentMode() {
+        return silentMode;
+    }
+
+    /** 上次警报进程异常退出时恢复原闹钟音量；当前有活动警报时不处理。 */
+    public void recoverStaleAlarmVolumeIfIdle() {
+        try {
+            if (active) {
+                return;
+            }
+            SharedPreferences sp = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            if (!sp.getBoolean(KEY_VOLUME_CHANGED, false)) {
+                return;
+            }
+            Log.w(TAG, "detected stale volume_changed flag with no active alarm; restoring original alarm volume");
+            restoreAlarmVolume();
+        } catch (Exception e) {
+            Log.w(TAG, "recoverStaleAlarmVolumeIfIdle failed: " + e);
+        }
+    }
+
+    public static void recoverStaleVolumeIfIdle(Context context) {
+        get(context).recoverStaleAlarmVolumeIfIdle();
+    }
+
     public int getAlertCount() {
         return alerts.size();
     }
@@ -225,12 +261,31 @@ public final class AlarmEngine {
                 if (wasActive) {
                     for (AlertEntry e : items) {
                         if (!e.test && !e.alertId.isEmpty()) {
+                            engine.recordAcknowledged(e.alertId);
                             engine.postAck(e.alertId, e.ackUrl);
                         }
                     }
                 }
             }
         });
+    }
+
+    /**
+     * fallback 模式（引擎已停止，但残留通知/界面仍可打开）下回发单条确认。
+     * 返回是否已接受并开始发送；alertId 非法或确认地址不在白名单内时返回 false。
+     */
+    public static boolean postFallbackAck(Context context, String alertId, String ackUrl) {
+        String id = alertId == null ? "" : alertId.trim();
+        if (!ACK_ID_PATTERN.matcher(id).matches()) {
+            Log.w(TAG, "fallback ack skipped: invalid alert_id=" + id);
+            return false;
+        }
+        AlarmEngine engine = get(context);
+        boolean started = engine.postAck(id, ackUrl);
+        if (started) {
+            engine.recordAcknowledged(id);
+        }
+        return started;
     }
 
     /** 不发送 ack 的静默停止（例如 90 秒自动停止）。 */
@@ -242,6 +297,86 @@ public final class AlarmEngine {
                 engine.stopInternal(reason, false, false);
             }
         });
+    }
+
+    private static final String ACKED_SEP = "\u001f";
+
+    private void recordAcknowledged(String alertId) {
+        String id = alertId == null ? "" : alertId.trim();
+        if (id.isEmpty()) {
+            return;
+        }
+        try {
+            SharedPreferences sp = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            long now = System.currentTimeMillis();
+            Set<String> kept = new HashSet<String>();
+            Set<String> old = sp.getStringSet(KEY_RECENT_ACKED, new HashSet<String>());
+            for (String item : old) {
+                if (item == null) {
+                    continue;
+                }
+                int sep = item.indexOf(ACKED_SEP);
+                if (sep <= 0) {
+                    continue;
+                }
+                long t;
+                try {
+                    t = Long.parseLong(item.substring(0, sep));
+                } catch (NumberFormatException e) {
+                    continue;
+                }
+                if (now - t < RECENT_ACKED_TTL_MS) {
+                    kept.add(item);
+                }
+            }
+            kept.add(now + ACKED_SEP + id.toLowerCase(Locale.US));
+            sp.edit().putStringSet(KEY_RECENT_ACKED, kept).apply();
+        } catch (Exception e) {
+            Log.w(TAG, "recordAcknowledged failed: " + e);
+        }
+    }
+
+    private boolean isRecentlyAcked(String alertId) {
+        String id = alertId == null ? "" : alertId.trim().toLowerCase(Locale.US);
+        if (id.isEmpty()) {
+            return false;
+        }
+        try {
+            SharedPreferences sp = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            long now = System.currentTimeMillis();
+            boolean hit = false;
+            Set<String> kept = new HashSet<String>();
+            Set<String> old = sp.getStringSet(KEY_RECENT_ACKED, new HashSet<String>());
+            for (String item : old) {
+                if (item == null) {
+                    continue;
+                }
+                int sep = item.indexOf(ACKED_SEP);
+                if (sep <= 0) {
+                    continue;
+                }
+                long t;
+                try {
+                    t = Long.parseLong(item.substring(0, sep));
+                } catch (NumberFormatException e) {
+                    continue;
+                }
+                if (now - t >= RECENT_ACKED_TTL_MS) {
+                    continue;
+                }
+                kept.add(item);
+                if (id.equals(item.substring(sep + 1))) {
+                    hit = true;
+                }
+            }
+            if (kept.size() != old.size()) {
+                sp.edit().putStringSet(KEY_RECENT_ACKED, kept).apply();
+            }
+            return hit;
+        } catch (Exception e) {
+            Log.w(TAG, "isRecentlyAcked failed: " + e);
+            return false;
+        }
     }
 
     private void startAlarm(String title, String text, String id, String url, boolean test) {
@@ -256,6 +391,10 @@ public final class AlarmEngine {
                     Log.i(TAG, "duplicate trigger ignored for active alert_id=" + cleanId);
                     return;
                 }
+            }
+            if (!test && isRecentlyAcked(cleanId)) {
+                Log.i(TAG, "delayed trigger ignored: alert_id recently acknowledged=" + cleanId);
+                return;
             }
         }
         if (test) {
@@ -471,6 +610,11 @@ public final class AlarmEngine {
 
     private void startTorch() {
         try {
+            if (app.checkSelfPermission(Manifest.permission.CAMERA)
+                    != PackageManager.PERMISSION_GRANTED) {
+                Log.w(TAG, "torch skipped: CAMERA permission not granted (请到 App 主界面授予相机权限)");
+                return;
+            }
             cameraManager = (CameraManager) app.getSystemService(Context.CAMERA_SERVICE);
             if (cameraManager == null) {
                 return;
@@ -639,6 +783,9 @@ public final class AlarmEngine {
                 big.append("热成像发现热源，请立即查看");
             }
             String summary = big.toString();
+            if (silentMode) {
+                summary = "静音测试模式已开启（不响铃/不震动/不闪光）\n" + summary;
+            }
             String ntitle;
             if (items.size() > 1) {
                 ntitle = "热源告警·未确认（" + items.size() + "条）";
@@ -646,6 +793,9 @@ public final class AlarmEngine {
                 ntitle = "测试警报";
             } else {
                 ntitle = "热源告警·未确认";
+            }
+            if (silentMode) {
+                ntitle = ntitle + "（静音测试）";
             }
             Notification.Builder b = new Notification.Builder(app, ALARM_CHANNEL_ID)
                     .setSmallIcon(android.R.drawable.stat_sys_warning)
@@ -696,53 +846,259 @@ public final class AlarmEngine {
 
     // ---------------- ack post ----------------
 
-    private void postAck(final String id, String url) {
+    private String fallbackAckBase() {
+        String base = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_ACK_BASE_URL, DEFAULT_ACK_BASE_URL);
+        if (base == null) {
+            base = DEFAULT_ACK_BASE_URL;
+        }
+        base = base.trim();
+        while (base.endsWith("/")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        return base;
+    }
+
+    private static String hostOfUrl(String url) {
+        if (url == null || url.trim().isEmpty()) {
+            return "";
+        }
+        try {
+            return normalizeHost(new URL(url.trim()).getHost());
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String normalizeHost(String host) {
+        if (host == null) {
+            return "";
+        }
+        String h = host.trim();
+        if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
+            h = h.substring(1, h.length() - 1);
+        }
+        int zone = h.indexOf('%');
+        if (zone >= 0) {
+            h = h.substring(0, zone);
+        }
+        return h.toLowerCase(Locale.US);
+    }
+
+    private boolean isAllowedAckTargetForPost(String candidate) {
+        try {
+            URL u = new URL(candidate);
+            String scheme = u.getProtocol();
+            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+                return false;
+            }
+            String host = normalizeHost(u.getHost());
+            if (host.isEmpty()) {
+                return false;
+            }
+            if (isLoopbackOrPrivateHost(host)) {
+                return true;
+            }
+            String fallbackHost = hostOfUrl(fallbackAckBase());
+            return !fallbackHost.isEmpty() && fallbackHost.equals(host);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean isLoopbackOrPrivateHost(String host) {
+        if ("localhost".equals(host)) {
+            return true;
+        }
+        if (host.indexOf(':') >= 0) {
+            return isPrivateOrLocalIpv6(host);
+        }
+        return isPrivateOrLocalIpv4(host);
+    }
+
+    private static boolean isPrivateOrLocalIpv4(int a, int b, int c, int d) {
+        // 127.0.0.0/8 loopback
+        if (a == 127) {
+            return true;
+        }
+        // 10.0.0.0/8
+        if (a == 10) {
+            return true;
+        }
+        // 172.16.0.0/12
+        if (a == 172 && b >= 16 && b <= 31) {
+            return true;
+        }
+        // 192.168.0.0/16
+        if (a == 192 && b == 168) {
+            return true;
+        }
+        // 169.254.0.0/16 link-local
+        if (a == 169 && b == 254) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isPrivateOrLocalIpv4(String host) {
+        String[] parts = host.split("\\.", -1);
+        if (parts.length != 4) {
+            return false;
+        }
+        int[] b = new int[4];
+        for (int i = 0; i < 4; i++) {
+            String p = parts[i];
+            if (p.isEmpty() || p.length() > 3) {
+                return false;
+            }
+            int v = 0;
+            for (int j = 0; j < p.length(); j++) {
+                char ch = p.charAt(j);
+                if (ch < '0' || ch > '9') {
+                    return false;
+                }
+                v = v * 10 + (ch - '0');
+            }
+            if (v > 255) {
+                return false;
+            }
+            b[i] = v;
+        }
+        return isPrivateOrLocalIpv4(b[0], b[1], b[2], b[3]);
+    }
+
+    private static boolean isPrivateOrLocalIpv6(String host) {
+        for (int i = 0; i < host.length(); i++) {
+            char ch = host.charAt(i);
+            boolean ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')
+                    || ch == ':' || ch == '.';
+            if (!ok) {
+                return false;
+            }
+        }
+        try {
+            byte[] addr = InetAddress.getByName(host).getAddress();
+            if (addr == null) {
+                return false;
+            }
+            if (addr.length == 4) {
+                return isPrivateOrLocalIpv4(addr[0] & 0xff, addr[1] & 0xff,
+                        addr[2] & 0xff, addr[3] & 0xff);
+            }
+            if (addr.length != 16) {
+                return false;
+            }
+            int b0 = addr[0] & 0xff;
+            int b1 = addr[1] & 0xff;
+            // ::1 loopback
+            boolean zeroPrefix = true;
+            for (int i = 0; i < 15; i++) {
+                if (addr[i] != 0) {
+                    zeroPrefix = false;
+                    break;
+                }
+            }
+            if (zeroPrefix && (addr[15] & 0xff) == 1) {
+                return true;
+            }
+            // fc00::/7 unique local（IPv6 私有地址）
+            if ((b0 & 0xfe) == 0xfc) {
+                return true;
+            }
+            // fe80::/10 link-local
+            if (b0 == 0xfe && (b1 & 0xc0) == 0x80) {
+                return true;
+            }
+            // ::ffff:a.b.c.d IPv4-mapped
+            boolean mapped = true;
+            for (int i = 0; i < 10; i++) {
+                if (addr[i] != 0) {
+                    mapped = false;
+                    break;
+                }
+            }
+            if (mapped && (addr[10] & 0xff) == 0xff && (addr[11] & 0xff) == 0xff) {
+                return isPrivateOrLocalIpv4(addr[12] & 0xff, addr[13] & 0xff,
+                        addr[14] & 0xff, addr[15] & 0xff);
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * POST /ack/<id> 到升级通知里的确认地址或兜底地址。
+     * 后台线程最多尝试 3 次（短间隔），不阻塞主线程；返回 false 表示目标地址被拒绝。
+     */
+    private boolean postAck(final String id, String url) {
         final String target;
         if (url != null && !url.trim().isEmpty()) {
             target = url.trim();
         } else {
-            String base = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .getString(KEY_ACK_BASE_URL, DEFAULT_ACK_BASE_URL);
-            if (base == null) {
-                base = DEFAULT_ACK_BASE_URL;
-            }
-            base = base.trim();
-            while (base.endsWith("/")) {
-                base = base.substring(0, base.length() - 1);
-            }
-            target = base + "/ack/" + id;
+            target = fallbackAckBase() + "/ack/" + id;
         }
         if (!target.startsWith("http://") && !target.startsWith("https://")) {
             Log.w(TAG, "ack url invalid, skip: " + target);
-            return;
+            return false;
+        }
+        if (!isAllowedAckTargetForPost(target)) {
+            Log.w(TAG, "ack url rejected by policy (allow loopback/RFC1918/link-local/fallback host only): " + target);
+            return false;
         }
         Log.i(TAG, "posting ack id=" + id + " url=" + target);
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
-                HttpURLConnection conn = null;
-                try {
-                    URL u = new URL(target);
-                    conn = (HttpURLConnection) u.openConnection();
-                    conn.setConnectTimeout(3000);
-                    conn.setReadTimeout(3000);
-                    conn.setRequestMethod("POST");
-                    conn.setDoOutput(true);
-                    conn.setFixedLengthStreamingMode(0);
-                    OutputStream os = conn.getOutputStream();
-                    os.close();
-                    int code = conn.getResponseCode();
-                    Log.i(TAG, "ack POST " + target + " -> HTTP " + code);
-                } catch (Exception e) {
-                    Log.w(TAG, "ack POST failed url=" + target + " err=" + e);
-                } finally {
-                    if (conn != null) {
-                        conn.disconnect();
+                final int maxAttempts = 3;
+                for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                    HttpURLConnection conn = null;
+                    boolean retry;
+                    try {
+                        URL u = new URL(target);
+                        conn = (HttpURLConnection) u.openConnection();
+                        conn.setConnectTimeout(3000);
+                        conn.setReadTimeout(3000);
+                        conn.setRequestMethod("POST");
+                        conn.setDoOutput(true);
+                        conn.setFixedLengthStreamingMode(0);
+                        conn.setInstanceFollowRedirects(false);
+                        OutputStream os = conn.getOutputStream();
+                        os.close();
+                        int code = conn.getResponseCode();
+                        if (code >= 200 && code < 300) {
+                            Log.i(TAG, "ack POST " + target + " -> HTTP " + code
+                                    + " (attempt " + attempt + "/" + maxAttempts + ")");
+                            return;
+                        }
+                        Log.w(TAG, "ack POST " + target + " -> HTTP " + code
+                                + " (attempt " + attempt + "/" + maxAttempts + ")");
+                        retry = attempt < maxAttempts;
+                    } catch (Exception e) {
+                        Log.w(TAG, "ack POST failed url=" + target + " attempt=" + attempt
+                                + "/" + maxAttempts + " err=" + e);
+                        retry = attempt < maxAttempts;
+                    } finally {
+                        if (conn != null) {
+                            conn.disconnect();
+                        }
+                    }
+                    if (retry) {
+                        try {
+                            Thread.sleep(700L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            Log.w(TAG, "ack retry interrupted url=" + target);
+                            return;
+                        }
                     }
                 }
+                Log.e(TAG, "ack POST giving up after " + maxAttempts + " attempts: " + target);
             }
         }, "thermal-ack");
-        t.setDaemon(true);
+        // 非守护线程：进程若即将退出也尽量把确认发完；仍在后台线程执行，不阻塞主线程。
+        t.setDaemon(false);
         t.start();
+        return true;
     }
 }

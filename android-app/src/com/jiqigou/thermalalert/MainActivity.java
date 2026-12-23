@@ -26,13 +26,18 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /** 权限状态面板 + 测试警报按钮 + ack 地址配置。 */
 public class MainActivity extends Activity {
     private static final String TAG = "ThermalAlert";
     private static final int REQ_POST_NOTIFICATIONS = 1001;
+    private static final int REQ_CAMERA = 1002;
 
     private TextView stListener;
     private TextView stNotifPerm;
+    private TextView stCamera;
     private TextView stFullScreen;
     private TextView stBattery;
     private TextView stDnd;
@@ -44,11 +49,23 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         AlarmEngine.ensureChannels(this);
+        // 上次进程被系统杀掉时可能没来得及恢复闹钟音量，这里在空闲状态下补恢复。
+        AlarmEngine.recoverStaleVolumeIfIdle(this);
         setContentView(buildLayout());
+        List<String> needPermissions = new ArrayList<String>();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_POST_NOTIFICATIONS);
+            needPermissions.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (checkSelfPermission(Manifest.permission.CAMERA)
+                != PackageManager.PERMISSION_GRANTED) {
+            needPermissions.add(Manifest.permission.CAMERA);
+        }
+        if (!needPermissions.isEmpty()) {
+            // 一次申请通知/相机权限，避免同一 Activity 并发多次 requestPermissions 导致后一次被忽略。
+            requestPermissions(needPermissions.toArray(new String[needPermissions.size()]),
+                    REQ_POST_NOTIFICATIONS);
         }
     }
 
@@ -145,6 +162,8 @@ public class MainActivity extends Activity {
     private View buildLayout() {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(0xFFFFFFFF);
+        // targetSdk 35 在 Android 15+ 强制 edge-to-edge，避免顶栏被状态栏遮挡。
+        scroll.setFitsSystemWindows(true);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(16), dp(20), dp(16), dp(28));
@@ -169,6 +188,7 @@ public class MainActivity extends Activity {
         LinearLayout perm = section("权限与运行状态");
         stListener = addStatusRow(perm, "通知使用权（监听 ntfy）");
         stNotifPerm = addStatusRow(perm, "通知权限");
+        stCamera = addStatusRow(perm, "相机权限（闪光灯）");
         stFullScreen = addStatusRow(perm, "全屏通知（锁屏弹出）");
         stBattery = addStatusRow(perm, "电池优化白名单");
         stDnd = addStatusRow(perm, "勿扰访问（可选）");
@@ -178,6 +198,12 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 refreshStatuses();
+            }
+        });
+        addButton(perm, "申请相机权限（闪光灯）", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
             }
         });
         root.addView(perm);
@@ -324,6 +350,10 @@ public class MainActivity extends Activity {
         }
         setStatus(stNotifPerm, notifPerm, "已授权", "未授权（通知/全屏可能无法显示）");
 
+        boolean cameraPerm = checkSelfPermission(Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED;
+        setStatus(stCamera, cameraPerm, "已授权", "未授权（闪光灯不会亮，其余警报正常）");
+
         boolean fullScreen = true;
         if (Build.VERSION.SDK_INT >= 34) {
             NotificationManager nm = getSystemService(NotificationManager.class);
@@ -404,6 +434,20 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        boolean cameraRequested = requestCode == REQ_CAMERA;
+        boolean cameraDenied = requestCode == REQ_CAMERA;
+        if (permissions != null && grantResults != null) {
+            for (int i = 0; i < permissions.length && i < grantResults.length; i++) {
+                if (Manifest.permission.CAMERA.equals(permissions[i])) {
+                    cameraRequested = true;
+                    cameraDenied = grantResults[i] != PackageManager.PERMISSION_GRANTED;
+                }
+            }
+        }
+        if (cameraRequested && cameraDenied) {
+            Toast.makeText(this, "未授权相机权限：闪光灯不会亮（响铃/震动不受影响）",
+                    Toast.LENGTH_LONG).show();
+        }
         refreshStatuses();
     }
 

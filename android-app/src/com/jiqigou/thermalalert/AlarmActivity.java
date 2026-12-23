@@ -19,6 +19,7 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.List;
 
@@ -28,6 +29,7 @@ public class AlarmActivity extends Activity {
 
     private TextView titleView;
     private TextView countView;
+    private TextView silentView;
     private LinearLayout alertsContainer;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private long createdElapsed;
@@ -35,13 +37,19 @@ public class AlarmActivity extends Activity {
     private String fallbackTitle = "";
     private String fallbackText = "";
     private String fallbackId = "";
+    private String fallbackAckUrl = "";
     private boolean fallbackTest = false;
+    /** 本次界面是否见过活动警报；用于区分“警报已停止”与“引擎未运行但残留通知打开”的 fallback 模式。 */
+    private boolean sawActive = false;
 
     private final Runnable pollRunnable = new Runnable() {
         @Override
         public void run() {
-            if (!AlarmEngine.get(AlarmActivity.this).isActive()
-                    && SystemClock.elapsedRealtime() - createdElapsed > 1500L) {
+            boolean active = AlarmEngine.get(AlarmActivity.this).isActive();
+            boolean hasFallback = !fallbackTitle.isEmpty() || !fallbackText.isEmpty()
+                    || !fallbackId.isEmpty();
+            if (!active && SystemClock.elapsedRealtime() - createdElapsed > 1500L
+                    && (sawActive || !hasFallback)) {
                 Log.i(TAG, "AlarmActivity finishing: engine no longer active");
                 finish();
                 return;
@@ -117,12 +125,27 @@ public class AlarmActivity extends Activity {
         root.addView(titleView);
 
         TextView hint = new TextView(this);
-        hint.setText("30 秒内未点击收到，请立即查看");
+        hint.setText("超时未确认将触发升级提醒");
         hint.setTextColor(Color.parseColor("#FFEBEE"));
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         hint.setGravity(Gravity.CENTER);
         hint.setPadding(0, 0, 0, dp(4));
         root.addView(hint);
+
+        // 静音测试模式提示：只提示状态，不改变静音行为。
+        silentView = new TextView(this);
+        silentView.setText("静音测试模式已开启（不响铃/不震动/不闪光）");
+        silentView.setTextColor(Color.parseColor("#FFEB3B"));
+        silentView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        silentView.setTypeface(Typeface.DEFAULT_BOLD);
+        silentView.setGravity(Gravity.CENTER);
+        silentView.setBackgroundColor(Color.parseColor("#7F0F0F"));
+        silentView.setPadding(dp(10), dp(8), dp(10), dp(8));
+        silentView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams silentLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        silentLp.bottomMargin = dp(8);
+        root.addView(silentView, silentLp);
 
         countView = new TextView(this);
         countView.setTextColor(Color.parseColor("#FFF8E1"));
@@ -156,7 +179,32 @@ public class AlarmActivity extends Activity {
             @Override
             public void onClick(View v) {
                 Log.i(TAG, "user pressed 我知道了（全部确认）");
-                AlarmEngine.acknowledge(AlarmActivity.this, "user_button");
+                AlarmEngine engine = AlarmEngine.get(AlarmActivity.this);
+                List<AlarmEngine.AlertEntry> activeItems = AlarmEngine.getActiveAlerts(AlarmActivity.this);
+                if (engine.isActive() || !activeItems.isEmpty()) {
+                    AlarmEngine.acknowledge(AlarmActivity.this, "user_button");
+                    finish();
+                    return;
+                }
+                // fallback 模式：引擎已停止（例如进程重启后从残留通知打开界面）。
+                if (fallbackTest) {
+                    Log.i(TAG, "fallback test alert: nothing to acknowledge");
+                    Toast.makeText(AlarmActivity.this, "测试警报无需确认", Toast.LENGTH_SHORT).show();
+                } else if (!fallbackId.isEmpty()) {
+                    boolean sent = AlarmEngine.postFallbackAck(
+                            AlarmActivity.this, fallbackId, fallbackAckUrl);
+                    if (sent) {
+                        Toast.makeText(AlarmActivity.this, "已回发确认", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(AlarmActivity.this,
+                                "无法回发确认：确认地址无效或不在允许范围（仅限本机/局域网/兜底地址）",
+                                Toast.LENGTH_LONG).show();
+                    }
+                } else {
+                    Toast.makeText(AlarmActivity.this,
+                            "无需确认：当前没有活动警报，也没有可用的告警编号",
+                            Toast.LENGTH_LONG).show();
+                }
                 finish();
             }
         });
@@ -188,11 +236,31 @@ public class AlarmActivity extends Activity {
         if (fallbackId == null) {
             fallbackId = "";
         }
+        fallbackAckUrl = intent.getStringExtra("ack_url");
+        if (fallbackAckUrl == null) {
+            fallbackAckUrl = "";
+        }
         fallbackTest = intent.getBooleanExtra("test", false);
     }
 
+    private void updateSilentBanner() {
+        if (silentView == null) {
+            return;
+        }
+        AlarmEngine engine = AlarmEngine.get(this);
+        boolean silent = engine.isActive()
+                ? engine.isSilentMode()
+                : getSharedPreferences(AlarmEngine.PREFS, MODE_PRIVATE)
+                        .getBoolean(AlarmEngine.KEY_SILENT_MODE, false);
+        silentView.setVisibility(silent ? View.VISIBLE : View.GONE);
+    }
+
     private void refreshAlerts() {
+        updateSilentBanner();
         List<AlarmEngine.AlertEntry> items = AlarmEngine.getActiveAlerts(this);
+        if (AlarmEngine.get(this).isActive() || !items.isEmpty()) {
+            sawActive = true;
+        }
         StringBuilder sig = new StringBuilder();
         sig.append(items.size());
         for (AlarmEngine.AlertEntry e : items) {

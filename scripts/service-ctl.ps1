@@ -7,12 +7,16 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 if (-not $ConfigPath) { $ConfigPath = Join-Path $Root "config.json" }
-elseif (-not [System.IO.Path]::IsPathRooted($ConfigPath)) { $ConfigPath = Join-Path $Root $ConfigPath }
+elseif (-not [System.IO.Path]::IsPathRooted($ConfigPath)) { $ConfigPath = Join-Path (Get-Location).Path $ConfigPath }
+$ConfigPath = [System.IO.Path]::GetFullPath($ConfigPath)
+# 与 bridge.py 保持一致：配置里的相对路径（log_dir / pid_file / archive_dir / ntfy 缓存等）
+# 以配置文件所在目录为基准解析，而不是固定仓库根目录。
+$ConfigDir = Split-Path -Parent $ConfigPath
 
 $VenvPython = Join-Path $Root ".venv\Scripts\python.exe"
 $BridgePy = Join-Path $Root "bridge.py"
 $NtfyExe = Join-Path $Root "vendor\ntfy-server\ntfy.exe"
-$LogDir = Join-Path $Root "logs"
+$LogDir = Join-Path $ConfigDir "logs"
 
 function Write-Info([string]$msg) { Write-Host "[thermal-notify] $msg" }
 function Write-Warn([string]$msg) { Write-Host "[thermal-notify] WARN: $msg" -ForegroundColor Yellow }
@@ -20,7 +24,7 @@ function Write-Err([string]$msg) { Write-Host "[thermal-notify] ERROR: $msg" -Fo
 
 function Resolve-CfgPath([string]$value) {
     if ([System.IO.Path]::IsPathRooted($value)) { return $value }
-    return (Join-Path $Root $value)
+    return (Join-Path $ConfigDir $value)
 }
 
 function Get-Config {
@@ -99,6 +103,21 @@ function Wait-Health([string]$HealthUrl, [int]$TimeoutSec = 20) {
     return $false
 }
 
+function Wait-AckHealth([string]$HealthUrl, [int]$TimeoutSec = 15) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $r = Invoke-WebRequest -UseBasicParsing -Uri $HealthUrl -TimeoutSec 1
+            if ($r.StatusCode -eq 200) {
+                $j = $r.Content | ConvertFrom-Json
+                if ($j.ok -eq $true) { return $true }
+            }
+        } catch { }
+        Start-Sleep -Milliseconds 250
+    }
+    return $false
+}
+
 function Show-Tail([string]$Path, [int]$Lines = 15) {
     if (Test-Path -LiteralPath $Path) {
         Write-Host "--- $Path (最后 $Lines 行) ---"
@@ -111,17 +130,21 @@ function Start-Services {
     foreach ($f in @($VenvPython, $BridgePy, $NtfyExe)) {
         if (-not (Test-Path -LiteralPath $f)) { throw "缺少文件: $f" }
     }
-    foreach ($d in @($LogDir, (Join-Path $Root "data\ntfy\attachments"), (Join-Path $Root "data\archive"))) {
+    $LogDir = if ($cfg.log_dir) { Resolve-CfgPath ([string]$cfg.log_dir) } else { Join-Path $ConfigDir "logs" }
+    $ArchiveDir = if ($cfg.archive_dir) { Resolve-CfgPath ([string]$cfg.archive_dir) } else { Join-Path $ConfigDir "data\archive" }
+    $ntfyDataDir = Join-Path $ConfigDir "data\ntfy"
+    foreach ($d in @($LogDir, $ArchiveDir, $ntfyDataDir)) {
         if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
     }
-    $ntfyPidFile = Join-Path $Root "data\ntfy.pid"
-    $watcherPidFile = Resolve-CfgPath $cfg.pid_file
+    $ntfyPidFile = Join-Path $ConfigDir "data\ntfy.pid"
+    $watcherPidFile = if ($cfg.pid_file) { Resolve-CfgPath ([string]$cfg.pid_file) } else { Join-Path $ConfigDir "data\watcher.pid" }
     $port = Get-NtfyPort $cfg
     $ntfyBase = ([string]$cfg.ntfy_url).TrimEnd("/")
     $healthUrl = "$ntfyBase/v1/health"
     $publicBase = ([string]$cfg.public_base_url).TrimEnd("/")
     $ackPort = if ($cfg.ack_port) { [int]$cfg.ack_port } else { 2587 }
     $ackPublicBase = if ($cfg.ack_public_base_url) { ([string]$cfg.ack_public_base_url).TrimEnd("/") } else { "http://127.0.0.1:$ackPort" }
+    $ackHealthUrl = "http://127.0.0.1:$ackPort/health"
 
     if ($publicBase -match '127\.0\.0\.1|localhost|\[::1\]') {
         Write-Info "检测到回环 public_base_url=$publicBase：按 USB/adb reverse 模式运行"
@@ -140,8 +163,8 @@ function Start-Services {
             $owner = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -First 1
             throw "端口 $port 已被其它进程占用 (pid=$($owner.OwningProcess))，不会结束它；请先排查或改 config.json 的 ntfy_url"
         }
-        $cacheFile = Resolve-CfgPath $cfg.ntfy_cache_file
-        $attachDir = Resolve-CfgPath $cfg.ntfy_attachment_cache_dir
+        $cacheFile = if ($cfg.ntfy_cache_file) { Resolve-CfgPath ([string]$cfg.ntfy_cache_file) } else { Join-Path $ConfigDir "data\ntfy\cache.db" }
+        $attachDir = if ($cfg.ntfy_attachment_cache_dir) { Resolve-CfgPath ([string]$cfg.ntfy_attachment_cache_dir) } else { Join-Path $ConfigDir "data\ntfy\attachments" }
         $cacheDuration = if ($cfg.ntfy_cache_duration) { [string]$cfg.ntfy_cache_duration } else { "24h" }
         foreach ($p in @((Split-Path -Parent $cacheFile), $attachDir)) {
             if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory -Path $p -Force | Out-Null }
@@ -218,6 +241,15 @@ function Start-Services {
         Write-Info "watcher 启动成功 (pid=$watcherId)"
     }
 
+    # ---- ack 服务健康检查 ----
+    if (-not (Wait-AckHealth $ackHealthUrl 15)) {
+        Write-Err "ack 健康检查失败: $ackHealthUrl（期望 200 且 JSON 为 {\"ok\":true}）"
+        Show-Tail (Join-Path $LogDir "watcher.log") 20
+        Show-Tail (Join-Path $LogDir "watcher.err.log") 20
+        throw "ack 健康检查失败: $ackHealthUrl"
+    }
+    Write-Info "ack 健康检查通过: $ackHealthUrl"
+
     Write-Host ""
     Write-Info "服务已就绪"
     Write-Host "  ntfy    : pid=$ntfyId  监听 0.0.0.0:$port  base-url=$publicBase"
@@ -225,14 +257,19 @@ function Start-Services {
     Write-Host "  订阅地址: $publicBase/$($cfg.topic)"
     Write-Host "  确认地址: $ackPublicBase/ack/<alert_id>  (健康检查 $ackPublicBase/health)"
     Write-Host "  日志目录: $LogDir  (watcher.log / ntfy.out.log / ntfy.err.log)"
-    Write-Host "  存档目录: $(Resolve-CfgPath $cfg.archive_dir)"
+    Write-Host "  存档目录: $ArchiveDir"
     exit 0
 }
 
 function Stop-Services {
-    $cfg = Get-Config
-    $ntfyPidFile = Join-Path $Root "data\ntfy.pid"
-    $watcherPidFile = Resolve-CfgPath $cfg.pid_file
+    $cfg = $null
+    try {
+        $cfg = Get-Config
+    } catch {
+        Write-Warn "读取配置失败（$($_.Exception.Message)），改用默认 PID/端口路径清理本项目进程"
+    }
+    $ntfyPidFile = Join-Path $ConfigDir "data\ntfy.pid"
+    $watcherPidFile = if ($cfg -and $cfg.pid_file) { Resolve-CfgPath ([string]$cfg.pid_file) } else { Join-Path $ConfigDir "data\watcher.pid" }
     $stoppedAny = $false
 
     # 只结束精确识别的本服务进程: watcher 先停，ntfy 后停。
@@ -263,7 +300,10 @@ function Stop-Services {
         }
         Remove-PidFile $pidFile
     }
-    $port = Get-NtfyPort $cfg
+    $port = 2586
+    if ($cfg) {
+        try { $port = Get-NtfyPort $cfg } catch { Write-Warn "ntfy_url 无效，使用默认端口 2586 做端口检查" }
+    }
     Start-Sleep -Milliseconds 300
     if (Test-PortListening $port) {
         $owner = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -First 1

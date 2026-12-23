@@ -13,9 +13,23 @@ if (-not $Url) {
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $Zip = Join-Path $OutDir "ntfy_${Version}_windows_amd64.zip"
+$Part = "$Zip.part"
+$Expected = if ($ExpectedSha256) { $ExpectedSha256.ToLowerInvariant() } else { "" }
 if (-not (Test-Path -LiteralPath $Zip)) {
+    if (Test-Path -LiteralPath $Part) { Remove-Item -LiteralPath $Part -Force -ErrorAction SilentlyContinue }
     Write-Host "Downloading $Url"
-    Invoke-WebRequest -Uri $Url -OutFile $Zip
+    try {
+        # 先下载到 .part，校验 SHA256 通过后再原子重命名，避免留下半截/损坏的正式文件。
+        Invoke-WebRequest -Uri $Url -OutFile $Part -TimeoutSec 300
+        $partSha = (Get-FileHash -LiteralPath $Part -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($Expected -and $partSha -ne $Expected) {
+            throw "SHA256 mismatch: expected $ExpectedSha256 got $partSha"
+        }
+        Move-Item -LiteralPath $Part -Destination $Zip -Force
+    } catch {
+        if (Test-Path -LiteralPath $Part) { Remove-Item -LiteralPath $Part -Force -ErrorAction SilentlyContinue }
+        throw
+    }
 } else {
     Write-Host "Reuse existing zip: $Zip"
 }
@@ -24,8 +38,9 @@ $sha = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant(
 Write-Host "zip=$Zip"
 Write-Host "size=$len"
 Write-Host "sha256=$sha"
-if ($ExpectedSha256 -and $sha -ne $ExpectedSha256.ToLowerInvariant()) {
-    throw "SHA256 mismatch: expected $ExpectedSha256 got $sha"
+if ($Expected -and $sha -ne $Expected) {
+    Remove-Item -LiteralPath $Zip -Force -ErrorAction SilentlyContinue
+    throw "SHA256 mismatch: expected $ExpectedSha256 got $sha (已删除损坏的 $Zip)"
 }
 if ($Extract) {
     $VendorDir = Join-Path $Root "vendor\ntfy-server"
