@@ -1,0 +1,41 @@
+# 运行配置与本地数据
+/config.json
+/logs/
+/data/
+/downloads/
+/vendor/
+/backup/
+
+# Python 环境与缓存
+/.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+
+# 测试临时产物与证据（截图/日志/本机模拟数据）
+/tests/evidence/
+/tests/manual_scan_debug/
+/tests/manual_multi/
+/tests/manual_test_config.json
+/tests/__pycache__/
+
+# Android 构建产物与本地签名密钥（不要提交）
+/android-app/build/
+/android-app/keystore/
+/android-app/.gradle/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.idsig
+*.keystore
+*.jks
+launcher.properties
+local.properties
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
