@@ -29,6 +29,19 @@
                      └─ 点“我知道了（全部确认）”→ POST 回各台电脑 :2587/ack/<id>
 ```
 
+## 界面截图
+
+以下截图来自 USB 调试模式的静音联调测试（模拟扫描包，抓拍图为红色占位图，确认地址为 `127.0.0.1` 测试端口；实际局域网部署会显示真实图和各台电脑的 IP）。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/ntfy-received-button.png" width="230" alt="ntfy 通知与收到按钮"><br>ntfy 通知：【收到】按钮 + 抓拍图</td>
+    <td align="center"><img src="docs/images/single-alert.png" width="230" alt="单条未确认告警全屏界面"><br>单条“未确认”告警全屏界面</td>
+    <td align="center"><img src="docs/images/multi-alert.png" width="230" alt="两条同时告警全屏界面"><br>两条同时告警：一次全部确认</td>
+    <td align="center"><img src="docs/images/app-settings.png" width="230" alt="热源警报 App 主界面"><br>App 主界面：权限/测试/兜底地址</td>
+  </tr>
+</table>
+
 ## 环境要求
 
 - Windows 10/11 + PowerShell 7（`pwsh`）
