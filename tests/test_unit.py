@@ -718,7 +718,7 @@ class AckManagerTests(unittest.TestCase):
         records = self.archive()
         self.assertEqual([r["status"] for r in records], ["escalated", "late_ack"])
         self.assertTrue(records[1]["late"])
-        self.assertIn("30 秒内未点击收到，请立即查看", records[0]["escalate_message"])
+        self.assertIn("0.25 秒内未点击收到，请立即查看", records[0]["escalate_message"])
         self.assertIn("告警编号：%s" % a.alert_id, records[0]["escalate_message"])
 
     def test_register_rejects_invalid_and_duplicate(self):

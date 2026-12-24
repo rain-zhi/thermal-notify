@@ -725,7 +725,7 @@ class Harness:
             ev.check(not msg_b2.get("attachment"), "升级通知为纯文字（无 attachment）", msg_b2.get("attachment"))
             body_b = msg_b2.get("message", "")
             ev.check("告警编号：%s" % id_b in body_b, "升级正文含告警编号", body_b)
-            ev.check("30 秒内未点击收到，请立即查看" in body_b, "升级正文含“30 秒内未点击收到，请立即查看”", body_b)
+            ev.check("0.6 秒内未点击收到，请立即查看" in body_b, "升级正文含“0.6 秒内未点击收到，请立即查看”", body_b)
             ev.check("方向：右前方(right)" in body_b, "升级正文含方向", body_b)
             ev.check("置信度：0.80" in body_b, "升级正文含置信度", body_b)
             ev.check("确认地址：%s/ack/%s" % (ack_base, id_b) in body_b, "升级正文含确认地址", body_b)
