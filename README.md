@@ -168,9 +168,9 @@ netsh advfirewall firewall add rule name="thermal-notify ack 2587" dir=in action
 
 #### 从 Releases 安装
 
-从 [Releases](https://github.com/rain-zhi/thermal-notify/releases) 下载 `thermal-alert-v1.1.apk`（版本 1.1，versionCode 2；SHA256 以 Release 页面说明为准）并安装到 Android 手机。
+从 [Releases](https://github.com/rain-zhi/thermal-notify/releases) 下载 `thermal-alert-v1.2.apk`（版本 1.2，versionCode 3；SHA256 以 Release 页面说明为准）并安装到 Android 手机。
 
-> 注：当前 Release 中的 `thermal-alert-v1.1.apk` 是较早的构建，尚未包含仓库最新源码里的修复（如相机权限/闪光灯、静音提示、确认地址限制等）；如需这些修复，请按下方“从源码构建”重新构建并安装。后续发布新 Release 后会更新此说明。
+> 注：v1.2 已包含仓库最新源码中的修复（相机权限/闪光灯、静音测试提示、确认地址限制、重复触发去重、异常退出后的音量恢复等）。
 
 手机需要授予：
 

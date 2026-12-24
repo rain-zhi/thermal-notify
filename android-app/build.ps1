@@ -81,7 +81,7 @@ try {
         --manifest (Join-Path $AppDir "AndroidManifest.xml") `
         -I $AndroidJar --java $GenDir `
         --min-sdk-version 26 --target-sdk-version 35 `
-        --version-code 2 --version-name 1.1 `
+        --version-code 3 --version-name 1.2 `
         $CompileRes
     if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed ($LASTEXITCODE)" }
 
